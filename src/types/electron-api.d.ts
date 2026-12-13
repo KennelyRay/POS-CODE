@@ -1,3 +1,6 @@
+import type { CreditStatementData } from '../utils/creditStatement';
+import type { UpdateFile } from '../utils/appUpdates';
+
 export {};
 
 interface Printer {
@@ -35,12 +38,26 @@ declare global {
       
       // Receipt printing
       printReceipt: (receiptData: ReceiptData, printerName?: string) => Promise<boolean>;
-      
+      printCreditStatement: (statementData: CreditStatementData, printerName?: string) => Promise<boolean>;
+
       // Test printing
       testPrint: (printerName?: string) => Promise<boolean>;
       
       // Cash drawer
       openCashDrawer: (printerName?: string) => Promise<boolean>;
+
+      // Automatic backups (Documents\POS Backups)
+      saveAutoBackup: (json: string, name: string) => Promise<{ path: string }>;
+      saveAutoBackupSync: (json: string, name: string) => { ok: true; path: string } | { ok: false; message: string };
+      getBackupFolder: () => Promise<string>;
+      openBackupFolder: () => Promise<void>;
+
+      // Updates from an installer file (e.g. on a USB drive)
+      getAppVersion: () => Promise<string>;
+      /** null when the dialog is cancelled. */
+      chooseUpdateFile: () => Promise<UpdateFile | null>;
+      /** Closes the app once the installer is running; the app opens again when it's done. */
+      installUpdateFile: (filePath: string) => Promise<void>;
     };
   }
 }

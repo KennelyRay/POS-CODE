@@ -1,4 +1,4 @@
-import React, { useContext, useMemo, useRef, useState } from 'react';
+import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box,
   Button,
@@ -26,6 +26,8 @@ import {
   EditOutlined as EditIcon,
   FileDownloadOutlined as ExportIcon,
   FileUploadOutlined as ImportIcon,
+  FolderOpenOutlined as FolderIcon,
+  SystemUpdateAlt as UpdateIcon,
   Inventory2Outlined as InventoryIcon,
   LightModeOutlined as LightIcon,
   LockOutlined as LockIcon,
@@ -46,6 +48,10 @@ import { useNotify } from '../contexts/NotificationContext';
 import { CATEGORY_ICONS, iconByName } from '../utils/categoryIcons';
 import { tracksStock } from '../utils/stock';
 import { BACKUP_ITEMS, buildBackup, describeValue, ParsedBackup, parseBackup } from '../utils/backup';
+import { autoBackupAvailable, getLastAutoBackupAt, saveAutoBackup, saveSnapshotBefore } from '../utils/autoBackup';
+import { chooseUpdateFile, installUpdateFile, updatesAvailable, useAppVersion } from '../utils/appUpdates';
+import { ipcErrorMessage } from '../utils/ipcError';
+import { useBasket } from '../contexts/BasketContext';
 import {
   DEFAULT_LOW_STOCK,
   getLastBackupAt,
@@ -58,7 +64,7 @@ import {
   setLowStockThreshold,
 } from '../utils/preferences';
 
-type SectionId = 'store' | 'categories' | 'printer' | 'appearance' | 'inventory' | 'account' | 'data';
+type SectionId = 'store' | 'categories' | 'printer' | 'appearance' | 'inventory' | 'account' | 'data' | 'updates';
 
 const SECTIONS: Array<{ id: SectionId; label: string; hint: string; Icon: typeof StoreIcon }> = [
   { id: 'store', label: 'Store', hint: 'Name and details printed on receipts', Icon: StoreIcon },
@@ -68,6 +74,7 @@ const SECTIONS: Array<{ id: SectionId; label: string; hint: string; Icon: typeof
   { id: 'inventory', label: 'Inventory', hint: 'Low-stock level', Icon: InventoryIcon },
   { id: 'account', label: 'Account & security', hint: 'Login name and password', Icon: LockIcon },
   { id: 'data', label: 'Backup & data', hint: 'Back up, restore, reports', Icon: BackupIcon },
+  { id: 'updates', label: 'App updates', hint: 'Version and USB updates', Icon: UpdateIcon },
 ];
 
 const daysAgo = (date: Date) => Math.floor((Date.now() - date.getTime()) / 86400000);
@@ -229,6 +236,50 @@ const Settings: React.FC = () => {
   const [eraseOpen, setEraseOpen] = useState(false);
   const [eraseText, setEraseText] = useState('');
 
+  const [lastAutoBackup, setLastAutoBackup] = useState(getLastAutoBackupAt);
+  const [backupFolder, setBackupFolder] = useState<string | null>(null);
+  useEffect(() => {
+    if (autoBackupAvailable()) window.electronAPI.getBackupFolder().then(setBackupFolder);
+  }, []);
+
+  const backUpNow = async () => {
+    try {
+      await saveAutoBackup();
+      setLastAutoBackup(getLastAutoBackupAt());
+      notify('Today’s backup is up to date', 'success');
+    } catch (error) {
+      notify(`Automatic backup failed: ${ipcErrorMessage(error)}`, 'error');
+    }
+  };
+
+  const openBackupFolder = () =>
+    window.electronAPI.openBackupFolder().catch((error) => notify(`Couldn’t open the folder: ${ipcErrorMessage(error)}`, 'error'));
+
+  // ---------- updates ----------
+  const appVersion = useAppVersion();
+  const { basket } = useBasket();
+  const [pendingUpdate, setPendingUpdate] = useState<{ path: string; version: string } | null>(null);
+  const [installing, setInstalling] = useState(false);
+
+  const pickUpdate = async () => {
+    const chosen = await chooseUpdateFile();
+    if (!chosen) return;
+    if ('error' in chosen) notify(chosen.error, 'error');
+    else setPendingUpdate(chosen);
+  };
+
+  const confirmUpdate = async () => {
+    if (!pendingUpdate) return;
+    setInstalling(true);
+    const error = await installUpdateFile(pendingUpdate.path);
+    // On success the app is closing; only a failure lands here
+    if (error) {
+      setInstalling(false);
+      setPendingUpdate(null);
+      notify(error, 'error');
+    }
+  };
+
   const downloadBackup = () => {
     const backup = buildBackup();
     saveAs(new Blob([JSON.stringify(backup)], { type: 'application/json' }), `pos_backup_${backup.exportedAt.slice(0, 10)}.json`);
@@ -251,14 +302,27 @@ const Settings: React.FC = () => {
     reader.readAsText(file);
   };
 
+  // A copy of the data as it is now goes to the backup folder first, so a mistaken
+  // restore or erase can be undone. If that copy can't be saved, nothing is changed.
+  const saveSafetyCopy = async (reason: 'restore' | 'erase') => {
+    try {
+      await saveSnapshotBefore(reason);
+      return true;
+    } catch (error) {
+      notify(`Nothing was changed: a safety copy of the current data couldn’t be saved first (${ipcErrorMessage(error)}).`, 'error');
+      return false;
+    }
+  };
+
   // Every page reads its data when it loads, so the app reloads after a restore or erase
-  const applyRestore = () => {
-    if (!restore) return;
+  const applyRestore = async () => {
+    if (!restore || !(await saveSafetyCopy('restore'))) return;
     for (const [key, value] of Object.entries(restore.data)) localStorage.setItem(key, value);
     window.location.reload();
   };
 
-  const eraseAll = () => {
+  const eraseAll = async () => {
+    if (!(await saveSafetyCopy('erase'))) return;
     for (const { key, erasable } of BACKUP_ITEMS) if (erasable) localStorage.removeItem(key);
     localStorage.removeItem('pos_basket');
     sessionStorage.removeItem('pos_basket');
@@ -773,8 +837,9 @@ const Settings: React.FC = () => {
                 startIcon={<PrintIcon />}
                 disabled={!selectedPrinter || isLoading}
                 onClick={async () => {
-                  const ok = await testPrint();
-                  notify(ok ? 'Test receipt printed' : 'The test print failed. Check the printer is on and connected.', ok ? 'success' : 'error');
+                  const result = await testPrint();
+                  if (result.ok) notify('Test receipt printed', 'success');
+                  else notify(`The test print failed. ${result.message}`, 'error');
                 }}
                 sx={{ mb: 2.5 }}
               >
@@ -954,6 +1019,39 @@ const Settings: React.FC = () => {
         return (
           <Box>
             <SectionHeader title="Backup & data" description="Keep a copy of everything on a USB drive or in the cloud." />
+            <Panel title="Automatic backup">
+              {autoBackupAvailable() ? (
+                <>
+                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, mb: 1.5 }}>
+                    <CheckIcon color="success" />
+                    <Typography variant="body2">
+                      {lastAutoBackup ? (
+                        <>
+                          Last saved <strong>{lastAutoBackup.toLocaleString('en-PH', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</strong>.
+                        </>
+                      ) : (
+                        'Not saved yet.'
+                      )}{' '}
+                      Saves every 10 minutes and when the app closes, keeping the last 30 days.
+                    </Typography>
+                  </Box>
+                  <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5, overflowWrap: 'anywhere' }}>
+                    Folder: {backupFolder ?? '…'}. These stay on this computer, so still copy a backup to a USB drive now and then. Restore any of
+                    them with Restore from backup below.
+                  </Typography>
+                  <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
+                    <Button variant="outlined" startIcon={<FolderIcon />} onClick={openBackupFolder}>
+                      Open folder
+                    </Button>
+                    <Button onClick={backUpNow}>Save now</Button>
+                  </Box>
+                </>
+              ) : (
+                <Typography variant="body2" color="text.secondary">
+                  Automatic backups run in the desktop app.
+                </Typography>
+              )}
+            </Panel>
             <Panel title="Full backup">
               <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1.5, mb: 1.5 }}>
                 {backupStale ? <WarningIcon color="warning" /> : <CheckIcon color="success" />}
@@ -1009,6 +1107,58 @@ const Settings: React.FC = () => {
             </Panel>
           </Box>
         );
+
+      case 'updates': {
+        const basketBusy = basket.length > 0;
+        return (
+          <Box>
+            <SectionHeader title="App updates" description="Install a new version from a USB drive. Your data stays as it is." />
+            <Panel title={appVersion ? `Installed: version ${appVersion}` : 'Installed version'}>
+              {updatesAvailable() ? (
+                <>
+                  <Typography variant="body2" color="text.secondary" component="div" sx={{ mb: 1.5 }}>
+                    <ol style={{ margin: 0, paddingLeft: 20 }}>
+                      <li>Copy the new installer (Ken-dal-Store-POS-Setup-&lt;version&gt;.exe) to a USB drive and plug it in.</li>
+                      <li>Choose it below. The app checks it’s newer, then closes, updates, and opens again in about a minute.</li>
+                    </ol>
+                  </Typography>
+                  <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, alignItems: 'center' }}>
+                    <Button variant="contained" startIcon={<UpdateIcon />} disabled={basketBusy} onClick={pickUpdate}>
+                      Install update from file…
+                    </Button>
+                    {basketBusy && (
+                      <Typography variant="caption" color="text.secondary">
+                        Finish or clear the basket first. Updating restarts the app.
+                      </Typography>
+                    )}
+                  </Box>
+                </>
+              ) : (
+                <Typography variant="body2" color="text.secondary">
+                  Updates install in the desktop app.
+                </Typography>
+              )}
+            </Panel>
+            <Dialog open={pendingUpdate !== null} onClose={() => !installing && setPendingUpdate(null)} maxWidth="xs" fullWidth>
+              <DialogTitle>Update to version {pendingUpdate?.version}?</DialogTitle>
+              <DialogContent>
+                <Typography color="text.secondary">
+                  The app closes, installs version {pendingUpdate?.version} (replacing {appVersion}), and opens again by itself. Your sales, products and
+                  credit records stay. A backup is saved as the app closes.
+                </Typography>
+              </DialogContent>
+              <DialogActions sx={{ px: 3, pb: 2.5 }}>
+                <Button color="inherit" disabled={installing} onClick={() => setPendingUpdate(null)}>
+                  Cancel
+                </Button>
+                <Button variant="contained" disabled={installing} onClick={confirmUpdate}>
+                  {installing ? 'Starting update…' : 'Update now'}
+                </Button>
+              </DialogActions>
+            </Dialog>
+          </Box>
+        );
+      }
     }
   })();
 
@@ -1159,7 +1309,15 @@ const Settings: React.FC = () => {
                 ))}
               </Box>
               <Typography variant="body2">
-                Anything not listed stays as it is. <strong>Download a backup of the current data first</strong> if you might need it. The app restarts after restoring.
+                Anything not listed stays as it is.{' '}
+                {autoBackupAvailable() ? (
+                  'A copy of the current data is saved to the backup folder first.'
+                ) : (
+                  <>
+                    <strong>Download a backup of the current data first</strong> if you might need it.
+                  </>
+                )}{' '}
+                The app restarts after restoring.
               </Typography>
             </>
           )}

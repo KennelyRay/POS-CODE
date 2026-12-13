@@ -864,19 +864,9 @@ const Basket: React.FC = () => {
     }
 
     // Automatically open cash drawer
-    try {
-      const drawerOpened = await openCashDrawer();
-      if (drawerOpened) {
-        console.log('Cash drawer opened successfully');
-        notify('Cash drawer opened successfully', 'success');
-      } else {
-        console.warn('Failed to open cash drawer - check printer connection');
-        notify('Cash drawer failed to open - check printer connection', 'warning');
-      }
-    } catch (error) {
-      console.error('Error opening cash drawer:', error);
-      notify('Error opening cash drawer - please check thermal printer', 'error');
-    }
+    const drawer = await openCashDrawer();
+    if (drawer.ok) notify('Cash drawer opened successfully', 'success');
+    else notify(`Cash drawer didn’t open. ${drawer.message}`, 'warning');
 
     // Prepare receipt data for printing
     const preparedReceiptData = {
@@ -902,26 +892,11 @@ const Basket: React.FC = () => {
     setShowPrintDialog(false);
     
     if (shouldPrint && selectedPrinter && receiptData) {
-      try {
-        const printSuccess = await printReceipt(receiptData);
-        if (printSuccess) {
-          notify(
-            `Payment processed & receipt printed! Change due: ₱${paymentDetails?.change.toLocaleString('en-PH', { minimumFractionDigits: 2 })}`,
-            'success'
-          );
-        } else {
-          notify(
-            `Payment processed! Change due: ₱${paymentDetails?.change.toLocaleString('en-PH', { minimumFractionDigits: 2 })} (Print failed)`,
-            'warning'
-          );
-        }
-      } catch (error) {
-        console.error('Print error:', error);
-        notify(
-          `Payment processed! Change due: ₱${paymentDetails?.change.toLocaleString('en-PH', { minimumFractionDigits: 2 })} (Print error)`,
-          'warning'
-        );
-      }
+      const printed = await printReceipt(receiptData);
+      const change = `Change due: ₱${paymentDetails?.change.toLocaleString('en-PH', { minimumFractionDigits: 2 })}`;
+      if (printed.ok) notify(`Payment processed & receipt printed! ${change}`, 'success');
+      // The receipt can be printed again from Receipts once the printer is fixed
+      else notify(`Payment processed! ${change}. The receipt didn’t print: ${printed.message}`, { severity: 'warning', duration: 10000 });
     } else {
       // No printing - just show success message
       const message = shouldPrint && !selectedPrinter 
@@ -944,17 +919,9 @@ const Basket: React.FC = () => {
       return;
     }
 
-    try {
-      const success = await testPrint();
-      if (success) {
-        notify('Test receipt printed successfully!', 'success');
-      } else {
-        notify('Failed to print test receipt', 'error');
-      }
-    } catch (error) {
-      console.error('Test print error:', error);
-      notify('Test print failed', 'error');
-    }
+    const result = await testPrint();
+    if (result.ok) notify('Test receipt printed successfully!', 'success');
+    else notify(`Test print failed. ${result.message}`, 'error');
   };
 
   const clearBasket = () => {

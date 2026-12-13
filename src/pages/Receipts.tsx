@@ -380,22 +380,16 @@ const Receipts: React.FC = () => {
   const handlePrint = useCallback(
     async (receipt: Receipt) => {
       setPrintingId(receipt.id);
-      try {
-        const success = await printReceipt({
-          ...receipt,
-          storeName: storeSettings?.storeName || 'Ken-dal Store',
-          storeAddress: storeSettings?.storeAddress || '123 Main Street, City',
-          birNumber: storeSettings?.birNumber || '',
-          qrData: getReceiptQrData(receipt),
-        });
-        if (success) notify('Receipt printed.', 'success');
-        else notify('Failed to print receipt. Check the printer connection.', 'error');
-      } catch (error) {
-        console.error('Error printing receipt:', error);
-        notify('Something went wrong while printing.', 'error');
-      } finally {
-        setPrintingId(null);
-      }
+      const result = await printReceipt({
+        ...receipt,
+        storeName: storeSettings?.storeName || 'Ken-dal Store',
+        storeAddress: storeSettings?.storeAddress || '123 Main Street, City',
+        birNumber: storeSettings?.birNumber || '',
+        qrData: getReceiptQrData(receipt),
+      });
+      setPrintingId(null);
+      if (result.ok) notify('Receipt printed.', 'success');
+      else notify(`Receipt didn’t print. ${result.message}`, 'error');
     },
     [notify, printReceipt, storeSettings]
   );

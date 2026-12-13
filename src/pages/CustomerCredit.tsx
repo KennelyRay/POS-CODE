@@ -36,14 +36,18 @@ import {
   PaymentsOutlined as CollectedIcon,
   PeopleOutline as PeopleIcon,
   PersonRemoveOutlined as RemoveCustomerIcon,
+  PrintOutlined as PrintIcon,
   ReceiptLongOutlined as OutstandingIcon,
   Search as SearchIcon,
   TableChartOutlined as CsvIcon,
   DataObject as BackupIcon,
 } from '@mui/icons-material';
-import { SaleRecord, SalesContext } from '../App';
+import { SaleRecord, SalesContext, StoreSettingsContext } from '../App';
 import { saveAs } from 'file-saver';
 import { useNotify } from '../contexts/NotificationContext';
+import { usePrinter } from '../contexts/PrinterContext';
+import { buildCreditStatement } from '../utils/creditStatement';
+import { getLoginUsername } from '../utils/preferences';
 
 interface CreditRecord {
   id: string;
@@ -51,6 +55,9 @@ interface CreditRecord {
   amount: number;
   description: string;
   status: 'paid' | 'unpaid';
+  /** When it was paid and the sale that logged the payment; missing on credits paid before this was kept. */
+  paidAt?: Date;
+  paymentRef?: string;
 }
 
 type Credits = { [customer: string]: CreditRecord[] };
@@ -89,7 +96,11 @@ const parseAmount = (value: string) => {
 const reviveCredits = (raw: any): Credits => {
   const converted: Credits = {};
   Object.keys(raw).forEach((customer) => {
-    converted[customer] = raw[customer].map((credit: any) => ({ ...credit, date: new Date(credit.date) }));
+    converted[customer] = raw[customer].map((credit: any) => ({
+      ...credit,
+      date: new Date(credit.date),
+      ...(credit.paidAt ? { paidAt: new Date(credit.paidAt) } : {}),
+    }));
   });
   return converted;
 };
@@ -179,6 +190,8 @@ const StatTile: React.FC<{ icon: React.ReactElement; label: string; value: strin
 
 const CustomerCredit: React.FC = () => {
   const salesContext = useContext(SalesContext);
+  const storeSettings = useContext(StoreSettingsContext);
+  const { printCreditStatement } = usePrinter();
   const notify = useNotify();
   const theme = useTheme();
   const wide = useMediaQuery(theme.breakpoints.up('lg'));
@@ -190,6 +203,7 @@ const CustomerCredit: React.FC = () => {
   const [sort, setSort] = useState<CustomerSort>('balance');
   const [recordTab, setRecordTab] = useState<RecordTab>('unpaid');
   const [exportMenu, setExportMenu] = useState<HTMLElement | null>(null);
+  const [printing, setPrinting] = useState(false);
 
   // quick add on the customer panel
   const [quickAmount, setQuickAmount] = useState('');
@@ -391,13 +405,20 @@ const CustomerCredit: React.FC = () => {
   // Marks credits paid and logs them as a General sale; Undo reverses both.
   const recordPayment = (customer: string, paid: CreditRecord[], sale: SaleRecord, message: string) => {
     const paidIds = new Set(paid.map((c) => c.id));
-    saveCredits({ ...credits, [customer]: credits[customer].map((c) => (paidIds.has(c.id) ? { ...c, status: 'paid' } : c)) });
+    saveCredits({
+      ...credits,
+      [customer]: credits[customer].map((c) => (paidIds.has(c.id) ? { ...c, status: 'paid', paidAt: sale.date, paymentRef: sale.id } : c)),
+    });
     salesContext.addSale(sale);
     const undo = () => {
       setCredits((current) => {
         const next = {
           ...current,
-          [customer]: (current[customer] ?? []).map((c) => (paidIds.has(c.id) ? { ...c, status: 'unpaid' as const } : c)),
+          [customer]: (current[customer] ?? []).map((c) => {
+            if (!paidIds.has(c.id)) return c;
+            const { paidAt, paymentRef, ...unpaid } = c;
+            return { ...unpaid, status: 'unpaid' as const };
+          }),
         };
         localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
         return next;
@@ -459,6 +480,26 @@ const CustomerCredit: React.FC = () => {
       setSelected(name);
     };
     notify(`Removed ${name}`, { severity: 'info', action: { label: 'Undo', onClick: undo } });
+  };
+
+  // Same printer, store details and messages as reprinting a receipt
+  const handlePrintStatement = async (customer: string) => {
+    setPrinting(true);
+    const statement = buildCreditStatement(
+      customer,
+      credits[customer] ?? [],
+      salesContext.sales,
+      {
+        storeName: storeSettings?.storeName || 'Ken-dal Store',
+        storeAddress: storeSettings?.storeAddress || '123 Main Street, City',
+        birNumber: storeSettings?.birNumber || '',
+      },
+      getLoginUsername()
+    );
+    const result = await printCreditStatement(statement);
+    setPrinting(false);
+    if (result.ok) notify('Credit statement printed.', 'success');
+    else notify(`Credit statement didn’t print. ${result.message}`, 'error');
   };
 
   // ---------- import / export ----------
@@ -837,6 +878,14 @@ const CustomerCredit: React.FC = () => {
                     {selectedSummary.balance > 0 ? `Collect ${formatPeso(selectedSummary.balance)}` : 'Nothing to collect'}
                   </Button>
                   <Box sx={{ flex: 1 }} />
+                  <Button
+                    variant="outlined"
+                    startIcon={<PrintIcon />}
+                    disabled={printing}
+                    onClick={() => handlePrintStatement(selectedSummary.name)}
+                  >
+                    {printing ? 'Printing…' : 'Print'}
+                  </Button>
                   <Tooltip title="Remove customer">
                     <IconButton aria-label={`Remove ${selectedSummary.name}`} onClick={() => setRemoveCustomer(selectedSummary.name)}>
                       <RemoveCustomerIcon />

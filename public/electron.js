@@ -1,5 +1,6 @@
-const { app, BrowserWindow, ipcMain } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
 const path = require('path');
+const fs = require('fs');
 const { spawn } = require('child_process');
 const isDev = !app.isPackaged;
 
@@ -88,259 +89,229 @@ function createWindow() {
 }
 
 // Thermal Printer IPC Handlers
-ipcMain.handle('get-printers', async () => {
-  return new Promise((resolve, reject) => {
-    // Try multiple Python paths for better compatibility
-    const pythonPaths = isDev 
-      ? ['python', 'python3', 'py']
-      : ['python', 'python3', 'py', 'C:\\\\Python313\\\\python.exe', 'C:\\\\Python312\\\\python.exe', 'C:\\\\Python311\\\\python.exe'];
-    
-    const scriptPath = isDev ? 'xp58_direct_usb.py' : path.join(process.resourcesPath, 'xp58_direct_usb.py');
-    
-    console.log('Getting Direct USB printers...');
-    console.log('Script path:', scriptPath);
-    console.log('Is development:', isDev);
-    console.log('Process resources path:', process.resourcesPath);
-    
-    let pythonFound = false;
-    let currentPythonIndex = 0;
-    
-    const tryNextPython = () => {
-      if (currentPythonIndex >= pythonPaths.length) {
-        console.error('No working Python found');
-        reject(new Error('Python not found'));
-        return;
-      }
-      
-      const pythonPath = pythonPaths[currentPythonIndex];
-      console.log(`Trying Python path: ${pythonPath}`);
-      
-      const pythonProcess = spawn(pythonPath, [scriptPath, 'list'], {
-        cwd: isDev ? process.cwd() : process.resourcesPath
-      });
-      
-      let output = '';
-      let errorOutput = '';
-      
-      pythonProcess.stdout.on('data', (data) => {
-        output += data.toString();
-      });
-      
-      pythonProcess.stderr.on('data', (data) => {
-        errorOutput += data.toString();
-      });
-      
-      pythonProcess.on('close', (code) => {
-        if (code === 0 && output.trim()) {
-          try {
-            const printers = JSON.parse(output);
-            console.log(`Found Direct USB printers: ${printers.length}`);
-            console.log(`Successfully used Python: ${pythonPath}`);
-            resolve(printers);
-          } catch (e) {
-            console.error('Failed to parse printer output:', e);
-            console.error('Raw output:', output);
-            currentPythonIndex++;
-            tryNextPython();
-          }
-        } else {
-          console.error(`Python ${pythonPath} failed with code ${code}:`, errorOutput);
-          currentPythonIndex++;
-          tryNextPython();
-        }
-      });
-      
-      pythonProcess.on('error', (error) => {
-        console.error(`Python ${pythonPath} spawn error:`, error);
-        currentPythonIndex++;
-        tryNextPython();
-      });
-    };
-    
-    tryNextPython();
-  });
-});
 
-ipcMain.handle('print-receipt', async (event, receiptData, printerName = null) => {
+// What each exit code of xp58_direct_usb.py means for the cashier
+const PRINTER_MESSAGES = {
+  1: 'Printing stopped partway. Check the paper and the printer, then try again.',
+  2: 'Printer not found. Check that it is switched on and its USB cable is plugged in.',
+  3: 'Could not connect to the printer over USB. Unplug it, plug it back in, and try again.',
+  4: 'The print data was invalid, so nothing was printed.',
+};
+const NO_PYTHON_MESSAGE = 'Printing needs Python with PyUSB, which is not set up on this computer. Run install_python_deps.bat, then try again.';
+// Codes that mean this Python could not run the script at all (nothing was sent to the printer),
+// so the next Python is tried: 5 = no PyUSB, 9009 = Windows' "Python was not found" stub.
+const TRY_ANOTHER_PYTHON = new Set([5, 9009]);
+
+// Runs xp58_direct_usb.py with args, trying each Python install in turn until one can run it.
+// Resolves with the script's output. Rejects with a message for the cashier.
+// Only a Python that couldn't start is retried; a print failure never is, so a slip can't print twice.
+function runPrinterScript(args, label) {
   return new Promise((resolve, reject) => {
     // Try multiple Python paths for better compatibility
-    const pythonPaths = isDev 
+    const pythonPaths = isDev
       ? ['python', 'python3', 'py']
       : ['python', 'python3', 'py', 'C:\\\\Python313\\\\python.exe', 'C:\\\\Python312\\\\python.exe', 'C:\\\\Python311\\\\python.exe'];
-    
+
     const scriptPath = isDev ? 'xp58_direct_usb.py' : path.join(process.resourcesPath, 'xp58_direct_usb.py');
-    
-    console.log('Printing receipt directly to XP-58 via USB:', receiptData.id);
-    
-    const args = ['print', '--data', JSON.stringify(receiptData)];
-    // Note: Direct USB doesn't need printer name parameter
-    
+
     let currentPythonIndex = 0;
-    
+
     const tryNextPython = () => {
       if (currentPythonIndex >= pythonPaths.length) {
-        console.error('No working Python found for printing');
-        reject(new Error('Python not found'));
+        console.error(`No working Python found for ${label}`);
+        reject(new Error(NO_PYTHON_MESSAGE));
         return;
       }
-      
+
       const pythonPath = pythonPaths[currentPythonIndex];
-      console.log(`Trying Python for printing: ${pythonPath}`);
-      
+      console.log(`Trying Python for ${label}: ${pythonPath}`);
+
       const pythonProcess = spawn(pythonPath, [scriptPath, ...args], {
         cwd: isDev ? process.cwd() : process.resourcesPath
       });
-      
+
       let output = '';
       let errorOutput = '';
-      
+
       pythonProcess.stdout.on('data', (data) => {
         output += data.toString();
       });
-      
+
       pythonProcess.stderr.on('data', (data) => {
         errorOutput += data.toString();
       });
-      
+
       pythonProcess.on('close', (code) => {
         if (code === 0) {
-          console.log('Receipt printed successfully via Direct USB');
-          resolve({ success: true, message: 'Receipt printed successfully' });
-        } else {
-          console.error(`Direct USB print failed with code ${code}:`, errorOutput);
+          resolve(output);
+        } else if (code === null || TRY_ANOTHER_PYTHON.has(code)) {
+          console.error(`Python ${pythonPath} could not run the ${label} (code ${code}):`, errorOutput);
           currentPythonIndex++;
           tryNextPython();
+        } else {
+          console.error(`Direct USB ${label} failed with code ${code}:`, errorOutput);
+          reject(new Error(PRINTER_MESSAGES[code] || `Printing failed (code ${code}). Check the printer, then try again.`));
         }
       });
-      
+
+      // Spawn errors (e.g. this Python isn't installed) fire before or instead of 'close'
       pythonProcess.on('error', (error) => {
         console.error(`Python ${pythonPath} spawn error:`, error);
+        pythonProcess.removeAllListeners('close');
         currentPythonIndex++;
         tryNextPython();
       });
     };
-    
+
     tryNextPython();
   });
+}
+
+ipcMain.handle('get-printers', async () => {
+  console.log('Getting Direct USB printers...');
+  const output = await runPrinterScript(['list'], 'printer list');
+  const printers = JSON.parse(output);
+  console.log(`Found Direct USB printers: ${printers.length}`);
+  return printers;
+});
+
+// Note: Direct USB doesn't need the printer name parameter
+ipcMain.handle('print-receipt', async (event, receiptData, printerName = null) => {
+  console.log('Printing receipt directly to XP-58 via USB:', receiptData.id);
+  await runPrinterScript(['print', '--data', JSON.stringify(receiptData)], 'printing');
+  console.log('Receipt printed successfully via Direct USB');
+  return { success: true, message: 'Receipt printed successfully' };
+});
+
+ipcMain.handle('print-credit-statement', async (event, statementData, printerName = null) => {
+  console.log('Printing credit statement directly to XP-58 via USB:', statementData.customerName);
+  await runPrinterScript(['credit', '--data', JSON.stringify(statementData)], 'credit statement');
+  console.log('Credit statement printed successfully via Direct USB');
+  return { success: true, message: 'Credit statement printed successfully' };
 });
 
 ipcMain.handle('test-print', async (event, printerName = null) => {
-  return new Promise((resolve, reject) => {
-    // Try multiple Python paths for better compatibility
-    const pythonPaths = isDev 
-      ? ['python', 'python3', 'py']
-      : ['python', 'python3', 'py', 'C:\\\\Python313\\\\python.exe', 'C:\\\\Python312\\\\python.exe', 'C:\\\\Python311\\\\python.exe'];
-    
-    const scriptPath = isDev ? 'xp58_direct_usb.py' : path.join(process.resourcesPath, 'xp58_direct_usb.py');
-    
-    console.log('Testing Direct USB printer...');
-    
-    let currentPythonIndex = 0;
-    
-    const tryNextPython = () => {
-      if (currentPythonIndex >= pythonPaths.length) {
-        console.error('No working Python found for test print');
-        reject(new Error('Python not found'));
-        return;
-      }
-      
-      const pythonPath = pythonPaths[currentPythonIndex];
-      console.log(`Trying Python for test print: ${pythonPath}`);
-      
-      const pythonProcess = spawn(pythonPath, [scriptPath, 'test'], {
-        cwd: isDev ? process.cwd() : process.resourcesPath
-      });
-      
-      let output = '';
-      let errorOutput = '';
-      
-      pythonProcess.stdout.on('data', (data) => {
-        output += data.toString();
-      });
-      
-      pythonProcess.stderr.on('data', (data) => {
-        errorOutput += data.toString();
-      });
-      
-      pythonProcess.on('close', (code) => {
-        if (code === 0) {
-          console.log('Direct USB test print completed successfully');
-          resolve({ success: true, message: 'Test print completed successfully' });
-        } else {
-          console.error(`Direct USB test print failed with code ${code}:`, errorOutput);
-          currentPythonIndex++;
-          tryNextPython();
-        }
-      });
-      
-      pythonProcess.on('error', (error) => {
-        console.error(`Python ${pythonPath} spawn error:`, error);
-        currentPythonIndex++;
-        tryNextPython();
-      });
-    };
-    
-    tryNextPython();
-  });
+  console.log('Testing Direct USB printer...');
+  await runPrinterScript(['test'], 'test print');
+  console.log('Direct USB test print completed successfully');
+  return { success: true, message: 'Test print completed successfully' };
 });
 
 ipcMain.handle('open-cash-drawer', async (event, printerName = null) => {
+  console.log('Opening cash drawer via thermal printer...');
+  await runPrinterScript(['drawer'], 'cash drawer');
+  console.log('Cash drawer opened successfully');
+  return true;
+});
+
+// ---------- Automatic backups ----------
+// The app saves its data to Documents\POS Backups: one file per day, rewritten through the day,
+// plus a snapshot taken just before a restore or erase. The newest 30 days are kept.
+
+const BACKUP_KEEP_DAYS = 30;
+const backupFolder = () => path.join(app.getPath('documents'), 'POS Backups');
+// Day files are pos-backup-2026-12-13.json; snapshots add the time and why, e.g. -142501-before-restore
+const BACKUP_NAME = /^(\d{4}-\d{2}-\d{2})(-\d{6}-before-(?:restore|erase))?$/;
+
+function writeAutoBackup(json, name) {
+  if (typeof json !== 'string' || !BACKUP_NAME.test(name)) throw new Error('Invalid backup');
+  const folder = backupFolder();
+  fs.mkdirSync(folder, { recursive: true });
+  const file = path.join(folder, `pos-backup-${name}.json`);
+  // Write then rename, so a crash mid-write never leaves a half-written backup
+  fs.writeFileSync(`${file}.tmp`, json);
+  fs.renameSync(`${file}.tmp`, file);
+
+  const days = new Map();
+  for (const entry of fs.readdirSync(folder)) {
+    const match = /^pos-backup-(.+)\.json$/.exec(entry);
+    const parts = match && BACKUP_NAME.exec(match[1]);
+    if (parts) days.set(parts[1], [...(days.get(parts[1]) || []), entry]);
+  }
+  const expired = [...days.keys()].sort().reverse().slice(BACKUP_KEEP_DAYS);
+  for (const day of expired) for (const entry of days.get(day)) fs.unlinkSync(path.join(folder, entry));
+  return { path: file };
+}
+
+ipcMain.handle('save-auto-backup', (event, json, name) => writeAutoBackup(json, name));
+
+// Used while the window closes, when an async reply might never arrive
+ipcMain.on('save-auto-backup-sync', (event, json, name) => {
+  try {
+    event.returnValue = { ok: true, ...writeAutoBackup(json, name) };
+  } catch (error) {
+    console.error('Final automatic backup failed:', error);
+    event.returnValue = { ok: false, message: error.message };
+  }
+});
+
+ipcMain.handle('get-backup-folder', () => backupFolder());
+
+ipcMain.handle('open-backup-folder', async () => {
+  fs.mkdirSync(backupFolder(), { recursive: true });
+  const error = await shell.openPath(backupFolder());
+  if (error) throw new Error(error);
+});
+
+// ---------- Updates from a file ----------
+// The store PC has no internet, so a new version comes on a USB drive: the installer the
+// build makes (Ken-dal-Store-POS-Setup-<version>.exe). The app checks it's a newer version,
+// copies it off the drive, installs it silently, and opens again. App data is kept.
+
+const INSTALLER_NAME = /^Ken-dal-Store-POS-Setup-(\d+)\.(\d+)\.(\d+)\.exe$/i;
+
+const compareVersions = (a, b) => {
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] - b[i];
+  return 0;
+};
+
+/** Checks a chosen file. Returns { path, version } or { error } with a message for the cashier. */
+function inspectInstaller(filePath) {
+  const match = INSTALLER_NAME.exec(path.basename(filePath));
+  if (!match) {
+    return { error: 'That isn’t a Ken-dal POS installer. Pick the file named Ken-dal-Store-POS-Setup-<version>.exe.' };
+  }
+  const version = match.slice(1).map(Number);
+  const installed = app.getVersion().split('.').map(Number);
+  const name = version.join('.');
+  if (compareVersions(version, installed) <= 0) {
+    return { error: `That installer is version ${name}, and version ${app.getVersion()} is already installed. Pick a newer one.` };
+  }
+  return { path: filePath, version: name };
+}
+
+ipcMain.handle('get-app-version', () => app.getVersion());
+
+ipcMain.handle('choose-update-file', async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: 'Choose the new version’s installer',
+    buttonLabel: 'Choose',
+    filters: [{ name: 'Ken-dal POS installer', extensions: ['exe'] }],
+    properties: ['openFile'],
+  });
+  if (result.canceled || result.filePaths.length === 0) return null;
+  return inspectInstaller(result.filePaths[0]);
+});
+
+ipcMain.handle('install-update-file', (event, filePath) => {
+  const checked = inspectInstaller(filePath);
+  if (checked.error) throw new Error(checked.error);
+  // Run it from this computer, so pulling out the USB drive can't break the install
+  const copy = path.join(app.getPath('temp'), path.basename(filePath));
+  fs.copyFileSync(filePath, copy);
+  // Silent, keeps the shortcuts, and opens the app when done (the switches electron-updater uses).
+  // The app only closes once the installer is running; if it can't start, the app stays open.
   return new Promise((resolve, reject) => {
-    // Try multiple Python paths for better compatibility
-    const pythonPaths = isDev 
-      ? ['python', 'python3', 'py']
-      : ['python', 'python3', 'py', 'C:\\\\Python313\\\\python.exe', 'C:\\\\Python312\\\\python.exe', 'C:\\\\Python311\\\\python.exe'];
-    
-    const scriptPath = isDev ? 'xp58_direct_usb.py' : path.join(process.resourcesPath, 'xp58_direct_usb.py');
-    
-    console.log('Opening cash drawer via thermal printer...');
-    
-    let currentPythonIndex = 0;
-    
-    const tryNextPython = () => {
-      if (currentPythonIndex >= pythonPaths.length) {
-        console.error('No working Python found for cash drawer');
-        resolve(false);
-        return;
-      }
-      
-      const pythonPath = pythonPaths[currentPythonIndex];
-      console.log(`Trying Python for cash drawer: ${pythonPath}`);
-      
-      const pythonProcess = spawn(pythonPath, [scriptPath, 'drawer'], {
-        cwd: isDev ? process.cwd() : process.resourcesPath
-      });
-      
-      let output = '';
-      let errorOutput = '';
-      
-      pythonProcess.stdout.on('data', (data) => {
-        output += data.toString();
-      });
-      
-      pythonProcess.stderr.on('data', (data) => {
-        errorOutput += data.toString();
-      });
-      
-      pythonProcess.on('close', (code) => {
-        if (code === 0) {
-          console.log('Cash drawer opened successfully');
-          resolve(true);
-        } else {
-          console.error(`Cash drawer open failed with code ${code}:`, errorOutput);
-          currentPythonIndex++;
-          tryNextPython();
-        }
-      });
-      
-      pythonProcess.on('error', (error) => {
-        console.error(`Python ${pythonPath} spawn error:`, error);
-        currentPythonIndex++;
-        tryNextPython();
-      });
-    };
-    
-    tryNextPython();
+    const installer = spawn(copy, ['--updated', '/S', '--force-run'], { detached: true, stdio: 'ignore' });
+    installer.on('error', (error) => {
+      console.error('Update installer failed to start:', error);
+      reject(new Error(`The installer couldn’t start: ${error.message}`));
+    });
+    installer.on('spawn', () => {
+      installer.unref();
+      resolve();
+      setTimeout(() => app.quit(), 500);
+    });
   });
 });
 

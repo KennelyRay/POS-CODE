@@ -7,10 +7,90 @@ Works with libusb-win32 driver when python-escpos fails
 import sys
 import json
 import argparse
-import usb.core
-import usb.util
 from datetime import datetime
 from typing import Dict, List, Any
+
+try:
+    import usb.core
+    import usb.util
+except ImportError:
+    usb = None
+
+# Exit codes; the app turns them into a message for the cashier (public/electron.js)
+EXIT_OK = 0
+EXIT_PRINT_FAILED = 1   # connected, but sending to the printer failed
+EXIT_NOT_FOUND = 2      # no XP-58 on USB: switched off or unplugged
+EXIT_USB_ERROR = 3      # found, but it couldn't be opened (driver or access problem)
+EXIT_BAD_DATA = 4       # the app sent missing or invalid print data
+EXIT_NO_PYUSB = 5       # this Python has no PyUSB; the app then tries another Python
+
+# Characters per line on 58mm paper at normal size. Double width halves it.
+LINE_WIDTH = 32
+DEFAULT_STORE_NAME = 'Ken-dal Store'
+DEFAULT_STORE_ADDRESS = '#6024 Purok 6 Kias Baguio City'
+
+
+def format_money(amount: float) -> str:
+    """Peso amount as printed on the receipt. The XP-58 code page has no peso sign."""
+    return f"P{amount:.2f}"
+
+
+def divider(char: str = '-') -> str:
+    return char * LINE_WIDTH + "\n"
+
+
+def fit(text: str, width: int) -> str:
+    """Cut text to width, ending in '...' when it had to be shortened."""
+    return text if len(text) <= width else text[:width - 3] + "..."
+
+
+def wrap(text: str, width: int = LINE_WIDTH, max_lines: int = 2) -> List[str]:
+    """Word-wrap text to width; words longer than a line are split, extra lines are dropped with '...'."""
+    lines: List[str] = []
+    current = ''
+    for word in text.split():
+        while len(word) > width:
+            if current:
+                lines.append(current)
+                current = ''
+            lines.append(word[:width])
+            word = word[width:]
+        if not current:
+            current = word
+        elif len(current) + 1 + len(word) <= width:
+            current += ' ' + word
+        else:
+            lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    if len(lines) > max_lines:
+        last = lines[max_lines - 1]
+        lines = lines[:max_lines - 1] + [last + '...' if len(last) + 3 <= width else last[:width - 3] + '...']
+    return lines or ['']
+
+
+def columns(left: str, right: str, width: int = LINE_WIDTH) -> str:
+    """One line with right flush to the right edge. Left is shortened if needed; right never is."""
+    room = width - len(right) - 1
+    left = fit(left, room) if room >= 4 else ''
+    return left + ' ' * (width - len(left) - len(right)) + right + "\n"
+
+
+def ledger_row(label: str, amount: str, balance: str) -> str:
+    """Label, amount and balance in three columns (7 + 12 + 1 + 12). Spills onto two lines if an amount is too long."""
+    if len(amount) <= 11 and len(balance) <= 12:
+        return f"{label:<7}{amount:>12} {balance:>12}\n"
+    return columns(label, amount) + columns("  Balance", balance)
+
+
+def format_local(iso: str, fmt: str) -> str:
+    """Format an ISO timestamp in this computer's time zone."""
+    try:
+        return datetime.fromisoformat(iso.replace('Z', '+00:00')).astimezone().strftime(fmt)
+    except (ValueError, AttributeError, OverflowError, OSError):
+        return str(iso or '')
+
 
 class XP58DirectUSB:
     """Direct USB communication with XP-58 using PyUSB only"""
@@ -19,15 +99,21 @@ class XP58DirectUSB:
         self.device = None
         self.ep_out = None
         self.ep_in = None
-    
+        # Why connect() failed, as an exit code
+        self.connect_error = EXIT_USB_ERROR
+        # Set once any write fails, so a half-printed slip isn't reported as printed
+        self.send_failed = False
+
     def connect(self) -> bool:
         """Connect to XP-58 via USB"""
+        self.connect_error = EXIT_USB_ERROR
         try:
             # Find XP-58 device
             self.device = usb.core.find(idVendor=0x0483, idProduct=0x070B)
-            
+
             if self.device is None:
                 print("Error: XP-58 not found (VID: 0x0483, PID: 0x070B)", file=sys.stderr)
+                self.connect_error = EXIT_NOT_FOUND
                 return False
             
             # Set configuration
@@ -61,13 +147,17 @@ class XP58DirectUSB:
         """Send raw data to printer"""
         try:
             if self.ep_out is None:
+                self.send_failed = True
                 return False
-            
+
             bytes_written = self.ep_out.write(data)
+            if bytes_written <= 0:
+                self.send_failed = True
             return bytes_written > 0
-            
+
         except Exception as e:
             print(f"Send error: {e}", file=sys.stderr)
+            self.send_failed = True
             return False
     
     def send_text(self, text: str) -> bool:
@@ -135,17 +225,46 @@ class XP58DirectUSB:
     def line_feed(self, lines: int = 1) -> bool:
         """Send line feeds"""
         return self.send_data(b'\n' * lines)
-    
+
+    # ---------- layout pieces shared by every printout ----------
+
+    def print_store_header(self, data: Dict[str, Any]) -> None:
+        """Store name (bold, double size), address and BIR number, centered."""
+        store_name = data.get('storeName', DEFAULT_STORE_NAME)
+        store_address = data.get('storeAddress', DEFAULT_STORE_ADDRESS)
+        bir_number = str(data.get('birNumber', '') or '').strip()
+
+        self.set_align_center()
+        self.set_bold_on()
+        self.set_size_double()
+        self.send_text(f"{store_name}\n")
+        self.set_size_normal()
+        self.send_text(f"{store_address}\n")
+        if bir_number:
+            self.send_text(f"BIR No: {bir_number}\n")
+        self.set_bold_off()
+
+    def print_title(self, title: str) -> None:
+        """Title between two dividers, followed by a blank line."""
+        self.send_text(divider())
+        self.send_text(f"{title}\n")
+        self.send_text(divider())
+        self.line_feed()
+
+    def feed_and_cut(self) -> None:
+        """Feed the last lines past the cutter, then cut."""
+        self.line_feed(3)
+        self.cut_paper()
+
+    # ---------- printouts ----------
+
     def create_receipt(self, receipt_data: Dict[str, Any]) -> bool:
         """Create and print a receipt"""
         try:
             # Initialize
             self.initialize_printer()
-            
+
             # Parse data
-            store_name = receipt_data.get('storeName', 'Ken-dal Store')
-            store_address = receipt_data.get('storeAddress', '#6024 Purok 6 Kias Baguio City')
-            bir_number = str(receipt_data.get('birNumber', '') or '').strip()
             receipt_id = receipt_data.get('id', 'N/A')
             date = receipt_data.get('date', datetime.now().isoformat())
             items = receipt_data.get('items', [])
@@ -154,29 +273,13 @@ class XP58DirectUSB:
             change = float(receipt_data.get('change', 0))
             qr_data = str(receipt_data.get('qrData', f'DISPLAY-{receipt_id}'))
             
-            # Format date
-            try:
-                parsed_date = datetime.fromisoformat(date.replace('Z', '+00:00'))
-                formatted_date = parsed_date.strftime('%Y-%m-%d %H:%M')
-            except:
-                formatted_date = str(date)
+            # The app sends UTC; print it in this computer's time zone
+            formatted_date = format_local(date, '%Y-%m-%d %H:%M')
             
             # Header
-            self.set_align_center()
-            # Store name - bold and larger font
-            self.set_bold_on()
-            self.set_size_double()
-            self.send_text(f"{store_name}\n")
-            self.set_size_normal()
-            self.send_text(f"{store_address}\n")
-            if bir_number:
-                self.send_text(f"BIR No: {bir_number}\n")
-            self.set_bold_off()
-            self.send_text("-" * 32 + "\n")
-            self.send_text("SALES RECEIPT\n")
-            self.send_text("-" * 32 + "\n")
-            self.line_feed()
-            
+            self.print_store_header(receipt_data)
+            self.print_title("SALES RECEIPT")
+
             # Receipt info
             self.set_align_left()
             self.send_text(f"Receipt: {receipt_id}\n")
@@ -185,50 +288,144 @@ class XP58DirectUSB:
             
             # Items
             self.send_text("ITEMS:\n")
-            self.send_text("." * 32 + "\n")
-            
+            self.send_text(divider('.'))
+
             for index, item in enumerate(items):
                 name = str(item.get('name', 'Unknown Item'))
                 quantity = int(item.get('quantity', 1))
                 price = float(item.get('price', 0))
                 line_total = quantity * price
-                
-                # Truncate long names
-                if len(name) > 20:
-                    name = name[:17] + "..."
-                
-                self.send_text(f"{name}\n")
-                self.send_text(f"  Qty: {quantity} @ P{price:.2f}\n")
-                self.send_text(f"  Item Total: P{line_total:.2f}\n")
+
+                self.send_text(f"{fit(name, 20)}\n")
+                self.send_text(f"  Qty: {quantity} @ {format_money(price)}\n")
+                self.send_text(f"  Item Total: {format_money(line_total)}\n")
                 if index < len(items) - 1:
                     self.line_feed()
-            
+
             # Summary
-            self.send_text("." * 32 + "\n")
+            self.send_text(divider('.'))
             self.set_bold_on()
-            self.send_text(f"TOTAL: P{total:.2f}\n")
+            self.send_text(f"TOTAL: {format_money(total)}\n")
             self.set_bold_off()
-            self.send_text(f"Cash: P{customer_money:.2f}\n")
-            self.send_text(f"Change: P{change:.2f}\n")
+            self.send_text(f"Cash: {format_money(customer_money)}\n")
+            self.send_text(f"Change: {format_money(change)}\n")
             self.line_feed()
-            
+
             # Footer
             self.set_align_center()
-            self.send_text("-" * 32 + "\n")
+            self.send_text(divider())
             self.send_text("Display QR Code\n")
             self.print_qr_code(qr_data)
             self.line_feed()
             self.send_text("Thank you!\n")
             self.send_text("Please come again\n")
-            self.line_feed(3)
-            
-            # Cut paper
-            self.cut_paper()
-            
+            self.feed_and_cut()
+
             return True
-            
+
         except Exception as e:
             print(f"Receipt creation error: {e}", file=sys.stderr)
+            return False
+
+    def create_credit_statement(self, data: Dict[str, Any]) -> bool:
+        """Print a customer's credit statement.
+
+        The app picks the transactions (the most recent ones, oldest first) and
+        works out the totals over the full history; this only lays them out.
+        """
+        try:
+            self.initialize_printer()
+
+            transactions = data.get('transactions', [])
+            total_count = int(data.get('totalTransactions', len(transactions)))
+            total_credit = float(data.get('totalCredit', 0))
+            total_payments = float(data.get('totalPayments', 0))
+            outstanding = float(data.get('outstanding', 0))
+
+            self.print_store_header(data)
+            self.print_title("CUSTOMER CREDIT STATEMENT")
+
+            # Customer and who printed it
+            self.set_align_left()
+            for line in wrap(f"Customer: {data.get('customerName', '')}", max_lines=2):
+                self.send_text(f"{line}\n")
+            self.send_text(f"Printed: {format_local(str(data.get('printedAt', '')), '%Y-%m-%d %H:%M')}\n")
+            self.send_text(f"Printed by: {fit(str(data.get('printedBy', '')), LINE_WIDTH - 12)}\n")
+            self.line_feed()
+
+            # Transactions: credits and payments in date order, with the balance after each
+            self.send_text("TRANSACTIONS:\n")
+            self.send_text(ledger_row('', 'Amount', 'Balance'))
+            self.send_text(divider('.'))
+            if not transactions:
+                self.set_align_center()
+                self.send_text("No credit transactions\n")
+                self.set_align_left()
+            elif total_count > len(transactions):
+                self.send_text(columns("Balance forward", format_money(float(data.get('balanceForward', 0)))))
+                self.line_feed()
+            for index, entry in enumerate(transactions):
+                is_payment = entry.get('kind') == 'payment'
+                amount = float(entry.get('amount', 0))
+                date = format_local(str(entry.get('date', '')), '%Y-%m-%d')[:10]
+                ref = str(entry.get('ref', ''))
+                if not date:
+                    self.send_text("Date not recorded\n")
+                elif ref:
+                    self.send_text(f"{date}  Ref {fit(ref, LINE_WIDTH - len(date) - 6)}\n")
+                else:
+                    self.send_text(f"{date}\n")
+                description = str(entry.get('description', ''))
+                if description or not is_payment:
+                    for line in wrap(description or 'Credit purchase'):
+                        self.send_text(f"{line}\n")
+                self.send_text(ledger_row(
+                    'Payment' if is_payment else 'Credit',
+                    f"-{format_money(amount)}" if is_payment else format_money(amount),
+                    format_money(float(entry.get('balance', 0))),
+                ))
+                if index < len(transactions) - 1:
+                    self.line_feed()
+            if total_count > len(transactions):
+                self.line_feed()
+                self.set_align_center()
+                for line in wrap(f"Showing last {len(transactions)} of {total_count} transactions"):
+                    self.send_text(f"{line}\n")
+                self.set_align_left()
+
+            # Totals over the whole history
+            self.send_text(divider('.'))
+            self.send_text(columns("Total credit:", format_money(total_credit)))
+            self.send_text(columns("Total payments:", f"-{format_money(total_payments)}" if total_payments else format_money(0)))
+            self.send_text(divider('.'))
+            self.set_bold_on()
+            self.send_text("OUTSTANDING BALANCE\n")
+            balance = format_money(outstanding)
+            if len(balance) <= LINE_WIDTH // 2:
+                self.set_size_double()
+                self.send_text(columns('', balance, LINE_WIDTH // 2))
+                self.set_size_normal()
+            else:
+                self.send_text(columns('', balance))
+            self.set_bold_off()
+
+            # Signature
+            self.line_feed(3)
+            self.send_text("Customer Signature: ____________\n")
+            self.line_feed()
+
+            # Footer
+            self.set_align_center()
+            self.send_text(divider())
+            self.send_text("Please keep this statement\n")
+            self.send_text("for your records.\n")
+            self.send_text("Thank you!\n")
+            self.feed_and_cut()
+
+            return True
+
+        except Exception as e:
+            print(f"Credit statement error: {e}", file=sys.stderr)
             return False
     
     def test_print(self) -> bool:
@@ -313,61 +510,60 @@ class XP58DirectUSB:
 def main():
     """Main function"""
     parser = argparse.ArgumentParser(description='XP-58 Direct USB Printer')
-    parser.add_argument('command', choices=['list', 'test', 'print', 'drawer'], 
+    parser.add_argument('command', choices=['list', 'test', 'print', 'credit', 'drawer'],
                        help='Command to execute')
-    parser.add_argument('--data', type=str, help='JSON receipt data for printing')
+    parser.add_argument('--data', type=str, help='JSON receipt or credit statement data for printing')
     parser.add_argument('--printer', type=str, help='Printer name (ignored for USB direct)')
     
     args = parser.parse_args()
-    
+
+    if usb is None:
+        print("Error: PyUSB is not installed for this Python (pip install pyusb)", file=sys.stderr)
+        sys.exit(EXIT_NO_PYUSB)
+
     printer = XP58DirectUSB()
-    
+
+    def run(job) -> None:
+        """Connect, run the job, and exit with the code for what happened."""
+        if not printer.connect():
+            sys.exit(printer.connect_error)
+        success = job()
+        printer.disconnect()
+        sys.exit(EXIT_OK if success and not printer.send_failed else EXIT_PRINT_FAILED)
+
     try:
         if args.command == 'list':
             printers = printer.list_printers()
             print(json.dumps(printers, indent=2))
-            
+
         elif args.command == 'test':
-            if printer.connect():
-                success = printer.test_print()
-                printer.disconnect()
-                sys.exit(0 if success else 1)
-            else:
-                sys.exit(1)
-                
-        elif args.command == 'print':
+            run(printer.test_print)
+
+        elif args.command in ('print', 'credit'):
             if not args.data:
                 print("Error: --data parameter required", file=sys.stderr)
-                sys.exit(1)
-            
+                sys.exit(EXIT_BAD_DATA)
+
             try:
-                receipt_data = json.loads(args.data)
+                print_data = json.loads(args.data)
             except json.JSONDecodeError as e:
                 print(f"Error: Invalid JSON: {e}", file=sys.stderr)
-                sys.exit(1)
-            
-            if printer.connect():
-                success = printer.create_receipt(receipt_data)
-                printer.disconnect()
-                sys.exit(0 if success else 1)
+                sys.exit(EXIT_BAD_DATA)
+
+            if args.command == 'credit':
+                run(lambda: printer.create_credit_statement(print_data))
             else:
-                sys.exit(1)
-                
+                run(lambda: printer.create_receipt(print_data))
+
         elif args.command == 'drawer':
-            # Open cash drawer
-            if printer.connect():
-                success = printer.open_cash_drawer()
-                printer.disconnect()
-                sys.exit(0 if success else 1)
-            else:
-                sys.exit(1)
-                
+            run(printer.open_cash_drawer)
+
     except KeyboardInterrupt:
         print("\nCancelled", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(EXIT_PRINT_FAILED)
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(EXIT_PRINT_FAILED)
 
 if __name__ == "__main__":
     main() 

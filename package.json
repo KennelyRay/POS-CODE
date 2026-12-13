@@ -1,6 +1,6 @@
 {
   "name": "pos-system",
-  "version": "1.26.0",
+  "version": "1.28.0",
   "private": true,
   "description": "Point of Sale System for KKK-A",
   "author": "KKK-A",
@@ -34,7 +34,7 @@
     "eject": "react-scripts eject",
     "postinstall": "electron-builder install-app-deps",
     "electron": "electron .",
-    "build:electron": "npm run build && electron-builder"
+    "build:electron": "npm run build && electron-builder --publish never"
   },
   "eslintConfig": {
     "extends": [
@@ -124,7 +124,10 @@
     ],
     "directories": {
       "buildResources": "assets",
-      "output": "dist-electron-1.26.0-installer"
+      "output": "dist-electron-1.28.0-installer"
+    },
+    "nsis": {
+      "artifactName": "Ken-dal-Store-POS-Setup-${version}.${ext}"
     },
     "win": {
       "target": "nsis",

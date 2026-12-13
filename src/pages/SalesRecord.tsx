@@ -56,6 +56,8 @@ const PAGE_SIZE = 60;
 // Each column only shows a handful of rows at once, so it starts smaller
 const COLUMN_PAGE_SIZE = 40;
 const QUICK_LOAD_AMOUNTS = [10, 20, 50, 100, 300];
+// What the store charges on top of the load itself: a ₱100 load costs the customer ₱105
+const LOAD_FEE = 5;
 
 const formatPeso = (value: number) => value.toLocaleString('en-PH', { style: 'currency', currency: 'PHP' });
 const pad = (value: number) => String(value).padStart(2, '0');
@@ -675,8 +677,11 @@ const LoadForm: React.FC<{ onAdd: AddHandler }> = ({ onAdd }) => {
   const [error, setError] = useState<string>();
   const amountRef = useRef<HTMLInputElement | null>(null);
 
-  const add = (price: number) =>
-    onAdd(newSale({ items: [{ name: `Load (${network})`, quantity: 1, price }], total: price, type: 'load' }));
+  const add = (price: number, name = `Load (${network})`) =>
+    onAdd(newSale({ items: [{ name, quantity: 1, price }], total: price, type: 'load' }));
+
+  // Quick add records what the customer pays; the name keeps the load amount
+  const addQuick = (load: number) => add(load + LOAD_FEE, `Load (${network}) ₱${load}`);
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -722,10 +727,18 @@ const LoadForm: React.FC<{ onAdd: AddHandler }> = ({ onAdd }) => {
       </Box>
       <Box sx={{ display: 'flex', gap: 0.75, flexWrap: 'wrap', alignItems: 'center' }}>
         <Typography variant="caption" color="text.secondary" sx={{ mr: 0.25 }}>
-          Quick add {network}:
+          Quick add {network} (+₱{LOAD_FEE} fee):
         </Typography>
         {QUICK_LOAD_AMOUNTS.map((value) => (
-          <Chip key={value} size="small" variant="outlined" label={`+₱${value}`} onClick={() => add(value)} sx={{ bgcolor: 'background.paper' }} />
+          <Chip
+            key={value}
+            size="small"
+            variant="outlined"
+            label={`₱${value} → ₱${value + LOAD_FEE}`}
+            aria-label={`Add ₱${value} ${network} load, customer pays ₱${value + LOAD_FEE}`}
+            onClick={() => addQuick(value)}
+            sx={{ bgcolor: 'background.paper' }}
+          />
         ))}
       </Box>
       <FormError message={error} />

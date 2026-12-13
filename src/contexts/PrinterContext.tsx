@@ -1,4 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, ReactNode } from 'react';
+import type { CreditStatementData } from '../utils/creditStatement';
+import { ipcErrorMessage } from '../utils/ipcError';
 
 interface Printer {
   type: string;
@@ -17,10 +19,33 @@ interface PrinterContextType {
   isLoading: boolean;
   setSelectedPrinter: (printerName: string | null) => void;
   refreshPrinters: () => Promise<void>;
-  printReceipt: (receiptData: any) => Promise<boolean>;
-  testPrint: () => Promise<boolean>;
-  openCashDrawer: () => Promise<boolean>;
+  printReceipt: (receiptData: any) => Promise<PrintResult>;
+  printCreditStatement: (statementData: CreditStatementData) => Promise<PrintResult>;
+  testPrint: () => Promise<PrintResult>;
+  openCashDrawer: () => Promise<PrintResult>;
 }
+
+/** The outcome of a print or drawer job; `message` says what went wrong, ready to show the cashier. */
+export type PrintResult = { ok: true } | { ok: false; message: string };
+
+const NOT_IN_DESKTOP_APP = 'Printing only works in the desktop app.';
+
+// The main process rejects with a message written for the cashier
+const printFailure = (error: unknown): PrintResult => ({
+  ok: false,
+  message: ipcErrorMessage(error) || 'Printing failed. Check the printer, then try again.',
+});
+
+const runJob = async (label: string, job: (() => Promise<unknown>) | undefined): Promise<PrintResult> => {
+  if (!job) return { ok: false, message: NOT_IN_DESKTOP_APP };
+  try {
+    await job();
+    return { ok: true };
+  } catch (error) {
+    console.error(`Error with ${label}:`, error);
+    return printFailure(error);
+  }
+};
 
 const PrinterContext = createContext<PrinterContextType | null>(null);
 
@@ -90,50 +115,18 @@ export const PrinterProvider: React.FC<PrinterProviderProps> = ({ children }) =>
     refreshPrinters();
   }, [refreshPrinters]);
 
-  const printReceipt = async (receiptData: any): Promise<boolean> => {
-    if (!window.electronAPI || !window.electronAPI.printReceipt) {
-      console.error('Printing API not available');
-      return false;
-    }
-    
-    try {
-      const success = await window.electronAPI.printReceipt(receiptData, selectedPrinter || undefined);
-      return success;
-    } catch (error) {
-      console.error('Error printing receipt:', error);
-      return false;
-    }
-  };
+  const api = window.electronAPI;
+  const printer = selectedPrinter || undefined;
 
-  const testPrint = async (): Promise<boolean> => {
-    if (!window.electronAPI || !window.electronAPI.testPrint) {
-      console.error('Test print API not available');
-      return false;
-    }
-    
-    try {
-      const success = await window.electronAPI.testPrint(selectedPrinter || undefined);
-      return success;
-    } catch (error) {
-      console.error('Error test printing:', error);
-      return false;
-    }
-  };
+  const printReceipt = (receiptData: any) =>
+    runJob('receipt print', api?.printReceipt && (() => api.printReceipt(receiptData, printer)));
 
-  const openCashDrawer = async (): Promise<boolean> => {
-    if (!window.electronAPI || !window.electronAPI.openCashDrawer) {
-      console.error('Cash drawer API not available');
-      return false;
-    }
-    
-    try {
-      const success = await window.electronAPI.openCashDrawer(selectedPrinter || undefined);
-      return success;
-    } catch (error) {
-      console.error('Error opening cash drawer:', error);
-      return false;
-    }
-  };
+  const printCreditStatement = (statementData: CreditStatementData) =>
+    runJob('credit statement print', api?.printCreditStatement && (() => api.printCreditStatement(statementData, printer)));
+
+  const testPrint = () => runJob('test print', api?.testPrint && (() => api.testPrint(printer)));
+
+  const openCashDrawer = () => runJob('cash drawer', api?.openCashDrawer && (() => api.openCashDrawer(printer)));
 
   const value: PrinterContextType = {
     printers,
@@ -142,6 +135,7 @@ export const PrinterProvider: React.FC<PrinterProviderProps> = ({ children }) =>
     setSelectedPrinter,
     refreshPrinters,
     printReceipt,
+    printCreditStatement,
     testPrint,
     openCashDrawer,
   };

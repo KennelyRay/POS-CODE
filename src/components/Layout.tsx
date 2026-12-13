@@ -34,6 +34,8 @@ import {
 import { StoreSettingsContext, ThemeContext } from '../App';
 import { useBasket } from '../contexts/BasketContext';
 import { usePrinter } from '../contexts/PrinterContext';
+import { useNotify } from '../contexts/NotificationContext';
+import { useAutoBackup } from '../utils/autoBackup';
 
 const drawerWidth = 248;
 
@@ -83,6 +85,11 @@ const Layout: React.FC = () => {
   const { selectedPrinter } = usePrinter();
   const [mobileOpen, setMobileOpen] = useState(false);
   const now = useClock();
+  const notify = useNotify();
+
+  useAutoBackup((message) =>
+    notify(`Automatic backup failed: ${message}. Download a backup from Settings › Backup & data.`, { severity: 'error', duration: 15000 })
+  );
 
   const basketCount = useMemo(() => basket.reduce((sum, item) => sum + item.quantity, 0), [basket]);
   const isDark = themeName === 'dark';
@@ -174,7 +181,7 @@ const Layout: React.FC = () => {
 
       <Box sx={{ px: 2.5, py: 2, borderTop: 1, borderColor: 'divider' }}>
         <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
-          Version 1.26.0 · Updated 2026-10-19
+          Version 1.28.0 · Updated 2026-12-13
         </Typography>
         <Typography variant="caption" color="text.secondary">
           Coded by Ken
