@@ -1,5 +1,6 @@
 import type { CreditStatementData } from '../utils/creditStatement';
 import type { UpdateFile } from '../utils/appUpdates';
+import type { ImportedPictures } from '../utils/productPictures';
 
 export {};
 
@@ -58,6 +59,13 @@ declare global {
       chooseUpdateFile: () => Promise<UpdateFile | null>;
       /** Closes the app once the installer is running; the app opens again when it's done. */
       installUpdateFile: (filePath: string) => Promise<void>;
+
+      // Product pictures, copied into the app's own folder
+      /** null when the dialog is cancelled. */
+      importPicturesFolder: () => Promise<ImportedPictures | null>;
+      /** The copied picture's file name, or null when the dialog is cancelled. */
+      chooseProductPicture: () => Promise<string | null>;
+      clearProductPictures: () => Promise<void>;
     };
   }
 }

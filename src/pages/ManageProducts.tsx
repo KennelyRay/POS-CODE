@@ -33,6 +33,7 @@ import {
   EditOutlined as EditIcon,
   FileDownloadOutlined as ExportIcon,
   FileUploadOutlined as ImportIcon,
+  ImageOutlined as PictureIcon,
   Inventory2Outlined as ProductsIcon,
   KeyboardArrowDown as ArrowDownIcon,
   PaymentsOutlined as ValueIcon,
@@ -47,6 +48,10 @@ import { Product, ProductsContext, StoreSettingsContext } from '../App';
 import { useNotify } from '../contexts/NotificationContext';
 import { buildPriceListPages, PriceListCategoryGroup, PriceListPrintContent } from '../components/PriceList';
 import { categoryIcon } from '../utils/categoryIcons';
+import { parseCsv } from '../utils/csv';
+import { ipcErrorMessage } from '../utils/ipcError';
+import { getProductPicture, pictureUrl, picturesAvailable, setProductPicture, useProductPictures } from '../utils/productPictures';
+import ProductPicture from '../components/ProductPicture';
 import { getLowStockThreshold } from '../utils/preferences';
 import { stockState, tracksStock } from '../utils/stock';
 
@@ -55,45 +60,21 @@ const UNCATEGORIZED = '__uncategorized__';
 
 type StockFilter = 'all' | 'low' | 'out' | 'nobarcode';
 type SortKey = 'name' | 'price-asc' | 'price-desc' | 'stock-asc' | 'stock-desc' | 'recent';
-type Draft = { id: string; name: string; category: string; price: string; quantity: string; trackStock: boolean; barcodes: string[] };
+type Draft = {
+  id: string;
+  name: string;
+  category: string;
+  price: string;
+  quantity: string;
+  trackStock: boolean;
+  barcodes: string[];
+  /** Picture file name; applied when the product is saved */
+  picture: string | null;
+};
 
 const formatPeso = (value: number) => value.toLocaleString('en-PH', { style: 'currency', currency: 'PHP' });
 const newId = () => `${Date.now()}${Math.floor(Math.random() * 1000)}`;
 const productsInStorage = (): Product[] => JSON.parse(localStorage.getItem('pos_products') || '[]');
-
-// RFC 4180-style parsing: quoted fields may hold commas, line breaks and doubled quotes
-const parseCsv = (text: string): string[][] => {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let field = '';
-  let quoted = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const c = text[i];
-    if (quoted) {
-      if (c === '"' && text[i + 1] === '"') {
-        field += '"';
-        i += 1;
-      } else if (c === '"') quoted = false;
-      else field += c;
-    } else if (c === '"') quoted = true;
-    else if (c === ',') {
-      row.push(field);
-      field = '';
-    } else if (c === '\n' || c === '\r') {
-      if (c === '\r' && text[i + 1] === '\n') i += 1;
-      row.push(field);
-      rows.push(row);
-      row = [];
-      field = '';
-    } else field += c;
-  }
-  if (field !== '' || row.length) {
-    row.push(field);
-    rows.push(row);
-  }
-  return rows.filter((r) => r.some((cell) => cell.trim() !== ''));
-};
-
 
 // ---------- list row ----------
 
@@ -114,9 +95,7 @@ const RowRoot = styled('div')(({ theme }) => ({
     width: 34,
     height: 34,
     borderRadius: 9,
-    placeItems: 'center',
-    color: theme.palette.primary.main,
-    backgroundColor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.16 : 0.1),
+    overflow: 'hidden',
     '& svg': { fontSize: 18 },
   },
   '& .row-main': { minWidth: 0 },
@@ -201,6 +180,7 @@ type RowProps = {
   product: Product;
   lowStock: number;
   icon: React.ReactElement;
+  picture: string | null;
   selected: boolean;
   editingPrice: boolean;
   onToggle: (id: string, checked: boolean) => void;
@@ -216,6 +196,7 @@ const ProductRow = React.memo(function ProductRow({
   product,
   lowStock,
   icon,
+  picture,
   selected,
   editingPrice,
   onToggle,
@@ -250,7 +231,7 @@ const ProductRow = React.memo(function ProductRow({
         aria-label={`Select ${product.name}`}
       />
       <span className="row-icon" aria-hidden>
-        {icon}
+        <ProductPicture src={picture} fallback={icon} sx={{ width: '100%', height: '100%' }} />
       </span>
       <div className="row-main">
         <p className="row-name" title={product.name}>
@@ -407,6 +388,7 @@ const ManageProducts: React.FC = () => {
   const [priceEditing, setPriceEditing] = useState<string | null>(null);
 
   const [draft, setDraft] = useState<Draft | null>(null);
+  const pictures = useProductPictures();
   const [barcodeInput, setBarcodeInput] = useState('');
   const [barcodeError, setBarcodeError] = useState('');
   const [nameError, setNameError] = useState('');
@@ -524,7 +506,8 @@ const ManageProducts: React.FC = () => {
 
   // ---------- editor ----------
 
-  const openEditor = useCallback((product?: Product, presetBarcode?: string) => {
+  // pictureOf: whose picture the draft starts with (a duplicate keeps the original's)
+  const openEditor = useCallback((product?: Product, presetBarcode?: string, pictureOf?: string) => {
     setDraft(
       product
         ? {
@@ -535,14 +518,24 @@ const ManageProducts: React.FC = () => {
             quantity: String(product.quantity),
             trackStock: tracksStock(product),
             barcodes: product.barcodes.filter(Boolean),
+            picture: getProductPicture(pictureOf ?? product.id),
           }
-        : { id: '', name: '', category: '', price: '', quantity: '', trackStock: false, barcodes: presetBarcode ? [presetBarcode] : [] }
+        : { id: '', name: '', category: '', price: '', quantity: '', trackStock: false, barcodes: presetBarcode ? [presetBarcode] : [], picture: null }
     );
     setBarcodeInput('');
     setBarcodeError('');
     setNameError('');
     setPriceError('');
   }, []);
+
+  const choosePicture = async () => {
+    try {
+      const file = await window.electronAPI.chooseProductPicture();
+      if (file) setDraft((d) => (d ? { ...d, picture: file } : d));
+    } catch (error) {
+      notify(`Couldn’t add the picture. ${ipcErrorMessage(error)}`, 'error');
+    }
+  };
 
   const barcodeOwner = (code: string, exceptId: string) => products.find((p) => p.id !== exceptId && p.barcodes.some((b) => b.trim() === code));
 
@@ -609,6 +602,7 @@ const ManageProducts: React.FC = () => {
       trackStock: draft.trackStock,
       barcodes,
     };
+    if (draft.picture !== getProductPicture(product.id)) setProductPicture(product.id, draft.picture);
     if (draft.id) {
       updateProduct(product);
       notify(`Saved ${name}`, 'success');
@@ -618,7 +612,7 @@ const ManageProducts: React.FC = () => {
     }
     if (keepOpen) {
       // Next product starts in the same category, the usual way stock gets entered
-      setDraft({ id: '', name: '', category, price: '', quantity: '', trackStock: draft.trackStock, barcodes: [] });
+      setDraft({ id: '', name: '', category, price: '', quantity: '', trackStock: draft.trackStock, barcodes: [], picture: null });
       setBarcodeInput('');
       setBarcodeError('');
       setNameError('');
@@ -666,7 +660,7 @@ const ManageProducts: React.FC = () => {
   const duplicate = useCallback(
     (product: Product) => {
       // Barcodes identify one product, so the copy starts without them
-      openEditor({ ...product, id: '', name: `${product.name} (copy)`, barcodes: [] });
+      openEditor({ ...product, id: '', name: `${product.name} (copy)`, barcodes: [] }, undefined, product.id);
     },
     [openEditor]
   );
@@ -1181,6 +1175,7 @@ const ManageProducts: React.FC = () => {
                 product={product}
                 lowStock={lowStock}
                 icon={iconFor(product.category)}
+                picture={pictures.show ? pictureUrl(pictures.pictures[product.id], pictures.revision) : null}
                 selected={selected.has(product.id)}
                 editingPrice={priceEditing === product.id}
                 onToggle={toggleSelected}
@@ -1356,6 +1351,30 @@ const ManageProducts: React.FC = () => {
                   </Box>
                 )}
               </Box>
+              {picturesAvailable() && (
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                  <ProductPicture
+                    src={pictureUrl(draft.picture ?? undefined, pictures.revision)}
+                    fallback={React.cloneElement(iconFor(draft.category), { sx: { fontSize: 30 } })}
+                    sx={{ width: 72, height: 72, borderRadius: '12px', border: 1, borderColor: 'divider' }}
+                  />
+                  <Box>
+                    <Typography variant="body2" color="text.secondary" sx={{ mb: 0.75 }}>
+                      {draft.picture ? 'Shown on the product’s tile in the basket' : 'No picture yet'}
+                    </Typography>
+                    <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
+                      <Button size="small" variant="outlined" startIcon={<PictureIcon />} onClick={choosePicture}>
+                        {draft.picture ? 'Change picture…' : 'Add picture…'}
+                      </Button>
+                      {draft.picture && (
+                        <Button size="small" color="inherit" onClick={() => setDraft({ ...draft, picture: null })}>
+                          Remove
+                        </Button>
+                      )}
+                    </Box>
+                  </Box>
+                </Box>
+              )}
             </DialogContent>
             <DialogActions sx={{ px: 3, pb: 2.5, gap: 1, flexWrap: 'wrap' }}>
               {draft.id && (

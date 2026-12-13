@@ -25,4 +25,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getAppVersion: () => ipcRenderer.invoke('get-app-version'),
   chooseUpdateFile: () => ipcRenderer.invoke('choose-update-file'),
   installUpdateFile: (filePath) => ipcRenderer.invoke('install-update-file', filePath),
+
+  // Product pictures
+  importPicturesFolder: () => ipcRenderer.invoke('import-pictures-folder'),
+  chooseProductPicture: () => ipcRenderer.invoke('choose-product-picture'),
+  clearProductPictures: () => ipcRenderer.invoke('clear-product-pictures'),
 });

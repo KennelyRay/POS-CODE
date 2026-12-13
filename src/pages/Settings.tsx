@@ -32,6 +32,7 @@ import {
   LightModeOutlined as LightIcon,
   LockOutlined as LockIcon,
   PaletteOutlined as AppearanceIcon,
+  PhotoLibraryOutlined as PicturesIcon,
   Print as PrintIcon,
   Refresh as RefreshIcon,
   StorefrontOutlined as StoreIcon,
@@ -52,6 +53,7 @@ import { autoBackupAvailable, getLastAutoBackupAt, saveAutoBackup, saveSnapshotB
 import { chooseUpdateFile, installUpdateFile, updatesAvailable, useAppVersion } from '../utils/appUpdates';
 import { ipcErrorMessage } from '../utils/ipcError';
 import { useBasket } from '../contexts/BasketContext';
+import ProductPicturesSettings from '../components/ProductPicturesSettings';
 import {
   DEFAULT_LOW_STOCK,
   getLastBackupAt,
@@ -64,7 +66,7 @@ import {
   setLowStockThreshold,
 } from '../utils/preferences';
 
-type SectionId = 'store' | 'categories' | 'printer' | 'appearance' | 'inventory' | 'account' | 'data' | 'updates';
+type SectionId = 'store' | 'categories' | 'printer' | 'appearance' | 'inventory' | 'pictures' | 'account' | 'data' | 'updates';
 
 const SECTIONS: Array<{ id: SectionId; label: string; hint: string; Icon: typeof StoreIcon }> = [
   { id: 'store', label: 'Store', hint: 'Name and details printed on receipts', Icon: StoreIcon },
@@ -72,6 +74,7 @@ const SECTIONS: Array<{ id: SectionId; label: string; hint: string; Icon: typeof
   { id: 'printer', label: 'Receipt printer', hint: 'Thermal printer and test print', Icon: PrintIcon },
   { id: 'appearance', label: 'Appearance', hint: 'Light or dark', Icon: AppearanceIcon },
   { id: 'inventory', label: 'Inventory', hint: 'Low-stock level', Icon: InventoryIcon },
+  { id: 'pictures', label: 'Product pictures', hint: 'Import and show product pictures', Icon: PicturesIcon },
   { id: 'account', label: 'Account & security', hint: 'Login name and password', Icon: LockIcon },
   { id: 'data', label: 'Backup & data', hint: 'Back up, restore, reports', Icon: BackupIcon },
   { id: 'updates', label: 'App updates', hint: 'Version and USB updates', Icon: UpdateIcon },
@@ -1105,6 +1108,14 @@ const Settings: React.FC = () => {
                 Erase all data…
               </Button>
             </Panel>
+          </Box>
+        );
+
+      case 'pictures':
+        return (
+          <Box>
+            <SectionHeader title="Product pictures" description="Pictures on the product tiles make items quicker to find. Bring them over on a USB drive." />
+            <ProductPicturesSettings Panel={Panel} />
           </Box>
         );
 

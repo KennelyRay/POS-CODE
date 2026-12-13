@@ -39,6 +39,8 @@ import { usePrinter } from '../contexts/PrinterContext';
 import { BasketItem, useBasket } from '../contexts/BasketContext';
 import PredictField, { Highlight } from '../components/PredictField';
 import { categoryIcon } from '../utils/categoryIcons';
+import { pictureUrl, picturesShown, useProductPictures } from '../utils/productPictures';
+import ProductPicture from '../components/ProductPicture';
 import { tracksStock } from '../utils/stock';
 import { getLowStockThreshold } from '../utils/preferences';
 
@@ -125,9 +127,11 @@ type ProductTileProps = {
   product: Product;
   quantityInBasket: number;
   onAdd: (product: Product) => void;
+  /** Set while pictures are shown: the picture's address (null for none) and the icon shown without one */
+  media?: { src: string | null; icon: React.ReactElement };
 };
 
-const ProductTile = React.memo(function ProductTile({ product, quantityInBasket, onAdd }: ProductTileProps) {
+const ProductTile = React.memo(function ProductTile({ product, quantityInBasket, onAdd, media }: ProductTileProps) {
   const inBasket = quantityInBasket > 0;
   return (
     <Card
@@ -141,6 +145,13 @@ const ProductTile = React.memo(function ProductTile({ product, quantityInBasket,
         onClick={() => onAdd(product)}
         sx={{ height: '100%', p: 1.75, display: 'flex', flexDirection: 'column', alignItems: 'stretch', gap: 1.5 }}
       >
+        {media && (
+          <ProductPicture
+            src={media.src}
+            fallback={React.cloneElement(media.icon, { sx: { fontSize: 36, opacity: 0.55 } })}
+            sx={{ height: 104, borderRadius: '10px', mb: -0.25 }}
+          />
+        )}
         <Typography
           fontWeight={600}
           title={product.name}
@@ -385,6 +396,28 @@ const Basket: React.FC = () => {
 
   const getCategoryIcon = (categoryName: string) => categoryIcon(categoryName, categories);
 
+  const pictures = useProductPictures();
+  const showPictures = picturesShown(pictures);
+  const pictureOf = (product: Product) => (pictures.show ? pictureUrl(pictures.pictures[product.id], pictures.revision) : null);
+  // One icon element per category, so the memoised tiles don't redraw on every keystroke
+  const tileIcon = useMemo(() => {
+    const cache = new Map<string, React.ReactElement>();
+    return (name: string) => {
+      if (!cache.has(name)) cache.set(name, categoryIcon(name, categories));
+      return cache.get(name)!;
+    };
+  }, [categories]);
+  // The memoised tiles need the same media object each render, so it's built once per product and picture
+  const tileMedia = useMemo(() => {
+    const cache = new Map<string, { src: string | null; icon: React.ReactElement }>();
+    return (product: Product) => {
+      const src = pictureUrl(pictures.pictures[product.id], pictures.revision);
+      const key = `${product.id}|${product.category}|${src}`;
+      if (!cache.has(key)) cache.set(key, { src, icon: tileIcon(product.category) });
+      return cache.get(key)!;
+    };
+  }, [pictures, tileIcon]);
+
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const normalizedSearchQuery = useMemo(() => deferredSearchQuery.trim().toLowerCase(), [deferredSearchQuery]);
 
@@ -516,20 +549,11 @@ const Basket: React.FC = () => {
     const barcodeHit = q !== '' && (product.barcodes ?? []).some((b) => b.toLowerCase() === q);
     return (
       <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
-        <Box
-          sx={{
-            width: 34,
-            height: 34,
-            flexShrink: 0,
-            borderRadius: '9px',
-            display: 'grid',
-            placeItems: 'center',
-            color: 'primary.main',
-            bgcolor: (t) => alpha(t.palette.primary.main, t.palette.mode === 'dark' ? 0.16 : 0.1),
-          }}
-        >
-          {React.cloneElement(getCategoryIcon(product.category), { fontSize: 'small' })}
-        </Box>
+        <ProductPicture
+          src={pictureOf(product)}
+          fallback={React.cloneElement(getCategoryIcon(product.category), { fontSize: 'small' })}
+          sx={{ width: 34, height: 34, borderRadius: '9px' }}
+        />
         <Box sx={{ minWidth: 0, flex: 1 }}>
           <Typography fontWeight={600} noWrap>
             <Highlight text={product.name} query={query} />
@@ -942,6 +966,7 @@ const Basket: React.FC = () => {
           product={product}
           quantityInBasket={basketById.get(product.id)?.quantity ?? 0}
           onAdd={handleAddToBasket}
+          media={showPictures ? tileMedia(product) : undefined}
         />
       ))}
     </Box>

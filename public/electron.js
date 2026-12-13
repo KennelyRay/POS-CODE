@@ -1,4 +1,5 @@
-const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, net, protocol, shell } = require('electron');
+const { pathToFileURL } = require('url');
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
@@ -315,6 +316,100 @@ ipcMain.handle('install-update-file', (event, filePath) => {
   });
 });
 
+// ---------- Product pictures ----------
+// Pictures are copied into the app's own folder, so the USB drive they came from can be removed.
+// The screen loads them as pos-picture://pic/<file name>; nothing outside that folder can be read.
+
+const PICTURE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp']);
+const PICTURE_MAX_BYTES = 10 * 1024 * 1024;
+const MANIFEST_MAX_BYTES = 5 * 1024 * 1024;
+const picturesFolder = () => path.join(app.getPath('userData'), 'product-pictures');
+const isPictureName = (name) =>
+  typeof name === 'string' && name !== '' && path.basename(name) === name && PICTURE_EXTENSIONS.has(path.extname(name).toLowerCase());
+
+protocol.registerSchemesAsPrivileged([{ scheme: 'pos-picture', privileges: { standard: true, secure: true, supportFetchAPI: true } }]);
+
+function servePictures() {
+  protocol.handle('pos-picture', (request) => {
+    let name;
+    try {
+      name = decodeURIComponent(new URL(request.url).pathname.slice(1));
+    } catch {
+      name = '';
+    }
+    if (!isPictureName(name)) return new Response('Not found', { status: 404 });
+    const file = path.join(picturesFolder(), name);
+    if (!fs.existsSync(file)) return new Response('Not found', { status: 404 });
+    return net.fetch(pathToFileURL(file).toString());
+  });
+}
+
+// Copies every picture in a folder the user picks (and its manifest.csv, if there is one).
+// A picture with the same file name as one already copied replaces it.
+ipcMain.handle('import-pictures-folder', async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: 'Choose the folder of product pictures',
+    properties: ['openDirectory'],
+  });
+  if (result.canceled || !result.filePaths.length) return null;
+  const source = result.filePaths[0];
+  const target = picturesFolder();
+  fs.mkdirSync(target, { recursive: true });
+
+  const files = [];
+  let skipped = 0;
+  for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    if (!isPictureName(entry.name)) continue;
+    const from = path.join(source, entry.name);
+    try {
+      if ((await fs.promises.stat(from)).size > PICTURE_MAX_BYTES) {
+        skipped += 1;
+        continue;
+      }
+      await fs.promises.copyFile(from, path.join(target, entry.name));
+      files.push(entry.name);
+    } catch (error) {
+      console.error('Could not copy picture', entry.name, error);
+      skipped += 1;
+    }
+  }
+
+  let manifest = '';
+  const manifestPath = path.join(source, 'manifest.csv');
+  try {
+    if (fs.existsSync(manifestPath) && fs.statSync(manifestPath).size <= MANIFEST_MAX_BYTES) {
+      manifest = fs.readFileSync(manifestPath, 'utf8');
+    }
+  } catch (error) {
+    console.error('Could not read manifest.csv', error);
+  }
+  return { folder: source, files, skipped, manifest };
+});
+
+// One picture for one product, picked by the user. It gets its own name so it never clashes.
+ipcMain.handle('choose-product-picture', async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: 'Choose a picture for this product',
+    properties: ['openFile'],
+    filters: [{ name: 'Pictures', extensions: [...PICTURE_EXTENSIONS].map((ext) => ext.slice(1)) }],
+  });
+  if (result.canceled || !result.filePaths.length) return null;
+  const from = result.filePaths[0];
+  const ext = path.extname(from).toLowerCase();
+  if (!PICTURE_EXTENSIONS.has(ext)) throw new Error('That file isn’t a picture.');
+  if (fs.statSync(from).size > PICTURE_MAX_BYTES) throw new Error('That picture is over 10 MB. Pick a smaller one.');
+  const name = `product-${Date.now()}-${Math.floor(Math.random() * 1e6)}${ext}`;
+  fs.mkdirSync(picturesFolder(), { recursive: true });
+  fs.copyFileSync(from, path.join(picturesFolder(), name));
+  return name;
+});
+
+// Deletes every copied picture
+ipcMain.handle('clear-product-pictures', () => {
+  fs.rmSync(picturesFolder(), { recursive: true, force: true });
+});
+
 // Handle app quit
 app.on('before-quit', () => {
   // Clear authentication state
@@ -366,6 +461,7 @@ app.whenReady().then(async () => {
     console.warn('Could not clear cache:', error.message);
   }
   
+  servePictures();
   createWindow();
 });
 

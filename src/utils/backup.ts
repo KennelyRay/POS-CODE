@@ -11,6 +11,7 @@ export const BACKUP_ITEMS: Array<{ key: string; label: string; erasable: boolean
   { key: 'pos_daily_sales', label: 'Daily gross sales', erasable: true },
   { key: 'customerCredits', label: 'Customer credit', erasable: true },
   { key: 'pos_staff', label: 'Staff', erasable: true },
+  { key: 'pos_product_pictures', label: 'Which picture each product uses', erasable: true },
   { key: 'pos_attendance', label: 'Attendance', erasable: true },
   { key: 'pos_store_settings', label: 'Store information', erasable: false },
   { key: 'pos_theme_name', label: 'Theme', erasable: false },
